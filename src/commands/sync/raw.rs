@@ -1,4 +1,4 @@
-//! Raw (non-image) asset processing: audio transcode/normalize and model passthrough.
+//! Raw (non-image) asset processing: audio transcode/normalize, model and mesh passthrough.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,6 +27,10 @@ use super::paths::relative_path;
 
 /// Progress label for the decode/normalize/encode pass.
 const TRANSCODE_PHASE: &str = "Transcoding";
+
+/// Every version of Roblox's `.mesh` format starts with this, followed by the
+/// version number.
+const MESH_MAGIC: &[u8] = b"version ";
 
 pub struct RawPending {
     pub name: String,
@@ -153,6 +157,10 @@ fn prepare_raw_file(
         }
     };
 
+    if kind == AssetKind::Mesh && !bytes.starts_with(MESH_MAGIC) {
+        anyhow::bail!("\"{}\" is not a Roblox .mesh file", path.display());
+    }
+
     let name = stem_name(&relative_path(path, base_path));
 
     // Audio cache key mixes source bytes with the settings fingerprint;
@@ -240,8 +248,8 @@ fn finish_raw_file(
     };
 
     // Audio transcoding may have emptied the buffer (dry run); don't try to
-    // image-compress audio or an empty buffer.
-    let data = if data.is_empty() {
+    // image-compress audio or an empty buffer. Meshes are copied untouched.
+    let data = if data.is_empty() || kind == AssetKind::Mesh {
         data
     } else {
         maybe_compress(data, &out_ext, compress_options)
@@ -583,5 +591,31 @@ mod tests {
         let prep = prepare_raw_file(&model, &base, None).unwrap();
         assert_eq!(prep.kind, AssetKind::Model(ModelFormat::Roblox));
         assert_eq!(prep.meta.resolve_asset_type(), None);
+    }
+
+    const MESH: &[u8] = b"version 2.00\nfake geometry";
+
+    #[test]
+    fn mesh_is_passed_through_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Coin.mesh");
+        std::fs::write(&path, MESH).unwrap();
+
+        let base = dir.path().to_string_lossy().into_owned();
+        let prep = prepare_raw_file(&path, &base, None).unwrap();
+        // Image compression set on the input must not touch meshes.
+        let done = finish_raw_file(prep, Some(&CompressOptions::default()), None, false).unwrap();
+        assert_eq!(done.kind, AssetKind::Mesh);
+        assert_eq!(done.bytes, MESH);
+        assert_eq!(done.hash, hash_bytes(MESH));
+    }
+
+    #[test]
+    fn file_that_is_not_a_mesh_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Coin.mesh");
+        std::fs::write(&path, b"<?xml version=\"1.0\"?>").unwrap();
+        let base = dir.path().to_string_lossy().into_owned();
+        assert!(prepare_raw_file(&path, &base, None).is_err());
     }
 }

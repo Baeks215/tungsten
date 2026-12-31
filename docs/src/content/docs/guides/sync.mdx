@@ -117,6 +117,27 @@ local grabberButton = script.Parent
 grabberButton.Image = Images.button_grabber_mobile
 ```
 
+### Meshes
+
+Roblox's native `.mesh` files sync like images do: `studio` copies them locally, and `cloud` uploads them as Mesh assets.
+
+```toml
+[inputs.meshes]
+path = "assets/meshes/**/*"
+output_path = "src/shared/Meshes.luau"
+```
+
+```luau
+local AssetService = game:GetService("AssetService")
+local Meshes = require(Assets.Meshes)
+
+local part = AssetService:CreateMeshPartAsync(Content.fromUri(Meshes.coin))
+```
+
+:::note
+Studio keeps a mesh it has loaded, so restart Studio to see an edited one.
+:::
+
 ## Some advanced things
 
 Optionally, there are some advanced features Tungsten offers. Here are some of them:

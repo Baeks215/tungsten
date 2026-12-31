@@ -50,6 +50,8 @@ pub enum AssetKind {
     Audio(AudioFormat),
     Model(ModelFormat),
     Animation,
+    /// Roblox's native `.mesh` geometry.
+    Mesh,
     /// Raw SVG, must be rasterized before upload.
     Svg,
 }
@@ -69,6 +71,7 @@ impl AssetKind {
             AssetKind::Image(_) | AssetKind::Svg => "Decal",
             AssetKind::Audio(_) => "Audio",
             AssetKind::Model(_) | AssetKind::Animation => "Model",
+            AssetKind::Mesh => "Mesh",
         }
     }
 
@@ -91,6 +94,7 @@ impl AssetKind {
             AssetKind::Model(ModelFormat::GltfJson) => "model/gltf+json",
             AssetKind::Model(ModelFormat::GltfBinary) => "model/gltf-binary",
             AssetKind::Model(ModelFormat::Roblox) | AssetKind::Animation => "model/x-rbxm",
+            AssetKind::Mesh => "model/x-file-mesh-data",
         }
     }
 
@@ -124,6 +128,7 @@ pub fn kind_from_ext(ext: &str) -> Option<AssetKind> {
         "gltf" => Some(AssetKind::Model(ModelFormat::GltfJson)),
         "glb" => Some(AssetKind::Model(ModelFormat::GltfBinary)),
         "rbxm" | "rbxmx" => Some(AssetKind::Model(ModelFormat::Roblox)),
+        "mesh" => Some(AssetKind::Mesh),
 
         _ => None,
     }
@@ -457,6 +462,15 @@ mod tests {
         assert!(AudioFormat::Wav.roblox_supported());
         assert!(AudioFormat::Flac.roblox_supported());
         assert!(!AudioFormat::M4a.roblox_supported());
+    }
+
+    #[test]
+    fn test_kind_from_ext_mesh() {
+        assert_eq!(kind_from_ext("mesh"), Some(AssetKind::Mesh));
+        assert_eq!(kind_from_ext("MESH"), Some(AssetKind::Mesh));
+        assert!(!AssetKind::Mesh.is_packable());
+        assert_eq!(AssetKind::Mesh.api_type(), "Mesh");
+        assert_eq!(AssetKind::Mesh.mime(), "model/x-file-mesh-data");
     }
 
     #[test]
