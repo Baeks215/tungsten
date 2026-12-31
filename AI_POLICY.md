@@ -9,7 +9,6 @@ AI tools are permitted, but with clear boundaries to maintain code quality, owne
 
 - [What's Allowed](#whats-allowed)
 - [Code Ownership](#code-ownership)
-- [Prompt & Instruction Files](#prompt--instruction-files)
 - [Disclosure](#disclosure)
 
 ---
@@ -37,25 +36,6 @@ This is the most important rule: **you are fully responsible for every line you 
 - If a reviewer asks you to explain your code, "the AI wrote it" is not an acceptable answer.
 
 > When in doubt, take the time to understand it before submitting.
-
----
-
-## Prompt & Instruction Files
-
-**AI prompt and instruction files must never be committed to this repository.** This includes, but is not limited to:
-
-| File                                                         | Tool                          |
-| ------------------------------------------------------------ | ----------------------------- |
-| `CLAUDE.md`                                                  | Claude / Anthropic            |
-| `AGENTS.md`                                                  | OpenAI Codex / general agents |
-| `.cursorrules`, `.cursor/rules`, `.mdc*`                     | Cursor                        |
-| `.github/copilot-instructions.md`, `copilot-instructions.md` | GitHub Copilot                |
-| `.aider*`                                                    | Aider                         |
-| `GEMINI.md`                                                  | Antigravity                   |
-
-These are personal configuration files for your local AI setup and have no place in the project repository. Either delete them when you're done, or add them to `.git/info/exclude` to keep them out of commits without touching any shared files.
-
-If you're unsure whether a file falls into this category, it probably does. Don't commit it.
 
 ---
 
