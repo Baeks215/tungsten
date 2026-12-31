@@ -52,6 +52,12 @@ enum Commands {
         #[arg(long)]
         api_key: Option<String>,
     },
+    /// Remove this checkout's asset copies from Roblox Studio's content folder
+    Clean {
+        /// Remove the copies of every project and worktree
+        #[arg(long)]
+        all: bool,
+    },
     /// Create a new tungsten.toml in the current directory
     Init,
     /// Migrate a v2 lockfile to the v3 name-keyed format (tungsten.lock)
@@ -159,6 +165,10 @@ async fn run(cli: Cli, is_syncing: Option<Arc<AtomicBool>>) -> anyhow::Result<()
             };
             let is_syncing = is_syncing.expect("is_syncing must be provided for the Watch command");
             commands::watch::run(config, api_key, target, is_syncing).await
+        }
+        Commands::Clean { all } => {
+            let config = config::load("tungsten.toml")?;
+            commands::clean::run(&config, all).await
         }
         Commands::Init => commands::init::run(),
         Commands::MigrateLock {

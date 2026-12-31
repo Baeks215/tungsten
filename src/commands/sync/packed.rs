@@ -1,19 +1,15 @@
 //! Spritesheet packing: bin-packs images into sheets, composites, and dispatches the result.
 
-use std::collections::HashMap;
-
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use rayon::prelude::*;
-use relative_path::RelativePathBuf;
 
 use super::Target;
-use super::codegen_write::{seed_web_assets, write_codegen};
-use super::dispatch::{SyncContext, copy_to_debug, copy_to_studio};
+use super::dispatch::{SyncContext, copy_to_debug, copy_to_studio, save_uploads};
 use super::dpi;
 use super::dpi_groups::group_dpi_variants;
 use crate::api::upload::UploadParams;
-use crate::core::assets::asset::{AssetKind, AssetMeta, ImageFormat, WebAsset};
+use crate::core::assets::asset::{AssetKind, AssetMeta, ImageFormat};
 use crate::core::assets::img::alpha_bleed::alpha_bleed;
 use crate::core::assets::img::compress::{CompressOptions, maybe_compress_png};
 use crate::core::assets::img::convert::encode_png;
@@ -30,10 +26,9 @@ pub async fn process_packed(
     compress_options: Option<&CompressOptions>,
     bleed: bool,
     uniform: Option<&pack::UniformOptions>,
-    web_assets: &HashMap<RelativePathBuf, WebAsset>,
-) -> u32 {
+    codegen_entries: &mut Vec<CodegenEntry>,
+) {
     let input_name = ctx.input_name;
-    let base_path = ctx.base_path;
 
     let sheet_base = sheet_meta
         .name
@@ -47,27 +42,11 @@ pub async fn process_packed(
         .to_string();
 
     let (dpi_groups, plain_images) = group_dpi_variants(images);
-    let mut codegen_entries: Vec<CodegenEntry> = Vec::new();
-
-    // Seed web assets into codegen entries
-    seed_web_assets(
-        web_assets,
-        base_path,
-        ctx.codegen.strip_extension,
-        ctx.codegen.strip_whitespace,
-        &mut codegen_entries,
-    );
 
     // DPI groups - process as individual per-variant uploads/copies instead of
     // waitlisting them. Each base emits exactly one `dpi_group` codegen entry.
-    ctx.errors += dpi::process_dpi_groups(
-        ctx,
-        dpi_groups,
-        bleed,
-        compress_options,
-        &mut codegen_entries,
-    )
-    .await;
+    ctx.errors +=
+        dpi::process_dpi_groups(ctx, dpi_groups, bleed, compress_options, codegen_entries).await;
 
     // Plain images - continue with normal packing and processing
     if !plain_images.is_empty() {
@@ -84,8 +63,7 @@ pub async fn process_packed(
                 clear_progress_line();
                 log!(warn, "Failed to pack images for \"{}\": {}", input_name, e);
                 ctx.errors += 1;
-                write_codegen(ctx, codegen_entries);
-                return ctx.errors;
+                return;
             }
         };
 
@@ -151,12 +129,13 @@ pub async fn process_packed(
 
             let cached = sheet_cache_hit(ctx, &processed.images, &hash);
 
-            let (asset_ref, sheet_id, sheet_uri) = match upload_or_copy_sheet(
+            let (asset_ref, sheet_id) = match upload_or_copy_sheet(
                 ctx,
                 sheet_meta,
                 &png_bytes,
                 &sheet_name,
                 &sheet_description,
+                &hash,
                 cached,
             )
             .await
@@ -169,26 +148,28 @@ pub async fn process_packed(
                 }
             };
 
-            // v3 lockfile: one entry per sprite, sharing the sheet's
-            // hash/id/uri, distinguished by its slice.
-            let sheet_index = idx as u32;
-            for img in &processed.images {
-                ctx.lockfile.upsert_sprite(
-                    ctx.input_name,
-                    &img.name,
-                    "image/png",
-                    &img.source_hash,
-                    &hash,
-                    sheet_id,
-                    sheet_uri.clone(),
-                    crate::core::postsync::lockfile::Slice {
-                        sheet: sheet_index,
-                        x: img.x,
-                        y: img.y,
-                        width: img.width,
-                        height: img.height,
-                    },
-                );
+            // v3 lockfile: one entry per sprite, sharing the sheet's hash/id,
+            // distinguished by its slice. Only the cloud target resolves an ID.
+            if let Some(sheet_id) = sheet_id {
+                let sheet_index = idx as u32;
+                for img in &processed.images {
+                    ctx.lockfile.upsert_sprite(
+                        ctx.input_name,
+                        &img.name,
+                        "image/png",
+                        &img.source_hash,
+                        &hash,
+                        sheet_id,
+                        crate::core::postsync::lockfile::Slice {
+                            sheet: sheet_index,
+                            x: img.x,
+                            y: img.y,
+                            width: img.width,
+                            height: img.height,
+                        },
+                    );
+                }
+                save_uploads(ctx);
             }
 
             for img in &processed.images {
@@ -201,39 +182,38 @@ pub async fn process_packed(
             }
         }
     }
-
-    write_codegen(ctx, codegen_entries);
-    ctx.errors
 }
 
-/// A sheet is cached when its first sprite's v3 entry already carries this
-/// sheet's processed hash and an id/uri — sprites share the sheet's fields,
-/// so one representative is enough.
+/// Cloud ID of an already uploaded sheet: its first sprite's v3 entry carries
+/// this sheet's processed hash and an ID. Sprites share the sheet's fields, so
+/// one representative is enough.
 fn sheet_cache_hit(
     ctx: &SyncContext<'_>,
     sprites: &[pack::PackedImage],
     sheet_hash: &str,
-) -> Option<(Option<u64>, Option<String>)> {
-    let first = sprites.first()?;
-    let e = ctx.lockfile.entry(ctx.input_name, &first.name)?;
-    (e.hash.as_deref() == Some(sheet_hash)).then(|| (e.id, e.studio_uri.clone()))
+) -> Option<u64> {
+    let e = ctx.lockfile.entry(ctx.input_name, &sprites.first()?.name)?;
+    e.id.filter(|_| e.hash.as_deref() == Some(sheet_hash))
 }
 
+/// Resolves a sheet for the current target. The second value is the cloud ID to
+/// record in the lockfile, set only by the cloud target.
 async fn upload_or_copy_sheet(
     ctx: &mut SyncContext<'_>,
     sheet_meta: &AssetMeta,
     png_bytes: &[u8],
     sheet_name: &str,
     sheet_description: &str,
-    cached: Option<(Option<u64>, Option<String>)>,
-) -> Result<(codegen::AssetRef, Option<u64>, Option<String>)> {
+    sheet_hash: &str,
+    cached: Option<u64>,
+) -> Result<(codegen::AssetRef, Option<u64>)> {
     if ctx.dry_run {
-        return Ok((codegen::AssetRef::Id(0), None, None));
+        return Ok((codegen::AssetRef::Id(0), None));
     }
 
     match ctx.target {
         Target::Cloud => {
-            if let Some((Some(cached_id), uri)) = cached {
+            if let Some(cached_id) = cached {
                 clear_progress_line();
                 log!(
                     debug,
@@ -241,10 +221,10 @@ async fn upload_or_copy_sheet(
                     sheet_name,
                     cached_id
                 );
-                return Ok((codegen::AssetRef::Id(cached_id), Some(cached_id), uri));
+                return Ok((codegen::AssetRef::Id(cached_id), Some(cached_id)));
             }
             let Some(c) = &ctx.client else {
-                return Ok((codegen::AssetRef::Id(0), None, None));
+                return Ok((codegen::AssetRef::Id(0), None));
             };
             let id = c
                 .upload(UploadParams {
@@ -261,28 +241,19 @@ async fn upload_or_copy_sheet(
                 })
                 .await
                 .with_context(|| format!("Failed to upload \"{}\"", sheet_name))?;
-            Ok((codegen::AssetRef::Id(id), Some(id), None))
+            Ok((codegen::AssetRef::Id(id), Some(id)))
         }
         Target::Studio => {
             let rel = format!("{}.png", sheet_name);
-            let uri = copy_to_studio(ctx, &rel, png_bytes)
+            let uri = copy_to_studio(ctx, &rel, sheet_hash, png_bytes)
                 .with_context(|| format!("Studio copy failed for \"{}\"", sheet_name))?;
-            let uri = Some(uri);
-            Ok((
-                codegen::AssetRef::Uri(uri.clone().unwrap()),
-                cached.and_then(|(id, _)| id),
-                uri,
-            ))
+            Ok((codegen::AssetRef::Uri(uri), None))
         }
         Target::Debug => {
             let rel = format!("{}.png", sheet_name);
             copy_to_debug(ctx, &rel, png_bytes)
                 .with_context(|| format!("Debug copy failed for \"{}\"", sheet_name))?;
-            Ok((
-                codegen::AssetRef::Id(0),
-                cached.and_then(|(id, _)| id),
-                None,
-            ))
+            Ok((codegen::AssetRef::Id(cached.unwrap_or(0)), None))
         }
     }
 }
@@ -292,43 +263,48 @@ mod tests {
     use super::*;
     use image::RgbaImage;
 
+    /// Debug syncs show the ID of a sheet that is already uploaded, else 0.
     #[test]
-    fn packed_images_are_added_to_codegen() {
-        let output_dir = tempfile::tempdir().unwrap();
-        let output_path = output_dir.path().join("icons.luau");
-        let images = vec![pack::InputImage {
+    fn debug_target_emits_sprites_with_the_cached_sheet_id() {
+        let image = pack::InputImage {
             name: "settings".to_string(),
             image: RgbaImage::new(16, 16),
             source_hash: String::new(),
-        }];
-        let mut lockfile = crate::core::postsync::lockfile::Lockfile::default();
-        let mut expected = std::collections::HashSet::new();
-        let mut ctx = super::super::dispatch::test_context(
-            "icons",
-            Target::Debug,
-            false,
-            &mut lockfile,
-            &mut expected,
-        );
-        ctx.output_path = output_path.to_str().unwrap();
-        let web_assets = HashMap::new();
+        };
+        let sheet = pack::pack(vec![image.clone()]).unwrap().remove(0);
+        let sheet_hash = hash_bytes(&encode_png(&sheet.image).unwrap());
 
-        let errors = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(process_packed(
-                &mut ctx,
-                &AssetMeta::default(),
-                images,
-                None,
-                false,
-                None,
-                &web_assets,
+        for (stored_hash, id) in [(sheet_hash.as_str(), 123), ("other sheet", 0)] {
+            let mut lockfile = crate::core::postsync::lockfile::Lockfile::default();
+            let entry = lockfile.entry_mut("icons", "settings");
+            entry.hash = Some(stored_hash.to_string());
+            entry.id = Some(123);
+            let mut ctx =
+                super::super::dispatch::test_context("icons", Target::Debug, false, &mut lockfile);
+            let mut entries = Vec::new();
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(process_packed(
+                    &mut ctx,
+                    &AssetMeta::default(),
+                    vec![image.clone()],
+                    None,
+                    false,
+                    None,
+                    &mut entries,
+                ));
+
+            assert_eq!(ctx.errors, 0);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "settings");
+            assert_eq!(entries[0].asset_ref, codegen::AssetRef::Id(id));
+            assert!(matches!(
+                entries[0].kind,
+                codegen::CodegenKind::Sprite {
+                    rect_size: (16, 16),
+                    ..
+                }
             ));
-
-        assert_eq!(errors, 0);
-        let generated = std::fs::read_to_string(output_path).unwrap();
-        assert!(generated.contains("settings"));
-        assert!(generated.contains("ImageRectOffset"));
-        assert!(generated.contains("ImageRectSize"));
+        }
     }
 }

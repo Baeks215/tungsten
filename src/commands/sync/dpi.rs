@@ -11,13 +11,13 @@ use tokio::task::JoinSet;
 use crate::core::assets::asset::{AssetKind, ImageFormat};
 use crate::core::assets::img::alpha_bleed::alpha_bleed;
 use crate::core::assets::img::compress::{CompressOptions, maybe_compress_png};
-use crate::core::postsync::codegen::CodegenEntry;
+use crate::core::postsync::codegen::{AssetRef, CodegenEntry};
 use crate::core::postsync::lockfile::hash_bytes;
 use crate::log;
 use crate::utils::logger::{clear_progress_line, progress};
 
 use super::Target;
-use super::dispatch::{SyncContext, copy_to_debug, copy_to_studio};
+use super::dispatch::{SyncContext, copy_to_debug, copy_to_studio, save_uploads};
 use super::dpi_groups::DpiGroups;
 use crate::core::assets::img::convert::encode_png;
 
@@ -97,9 +97,9 @@ pub async fn process_dpi_groups(
 
     let total_variants: usize = by_base.values().map(Vec::len).sum();
 
-    // Resolved (scale, id) pairs per base: cache hits and fresh uploads land
+    // Resolved (scale, asset ref) pairs per base: cache hits and fresh uploads land
     // in the same bucket so each base emits a single codegen entry.
-    let mut resolved: HashMap<String, Vec<(u8, u64)>> = HashMap::new();
+    let mut resolved: HashMap<String, Vec<(u8, AssetRef)>> = HashMap::new();
     let mut dispatched = 0usize;
 
     // DPI uploads resolve to (base, scale, id, hash), which is richer than the
@@ -111,7 +111,7 @@ pub async fn process_dpi_groups(
     for (base_name, tasks) in by_base {
         // v3 parent entry: `source_hash` of the 1x variant (or the first
         // available), variants land under `dpi` per scale.
-        if !dry_run {
+        if target == Target::Cloud && !dry_run {
             let parent_source = tasks
                 .iter()
                 .find(|(s, ..)| *s == 1)
@@ -134,7 +134,7 @@ pub async fn process_dpi_groups(
                 resolved
                     .entry(base_name.clone())
                     .or_default()
-                    .push((scale, 0));
+                    .push((scale, AssetRef::Id(0)));
                 continue;
             }
 
@@ -152,14 +152,14 @@ pub async fn process_dpi_groups(
                         resolved
                             .entry(base_name.clone())
                             .or_default()
-                            .push((scale, cached));
+                            .push((scale, AssetRef::Id(cached)));
                         continue;
                     }
                     let Some(c) = &ctx.client else {
                         resolved
                             .entry(base_name.clone())
                             .or_default()
-                            .push((scale, 0));
+                            .push((scale, AssetRef::Id(0)));
                         continue;
                     };
                     let c_arc = Arc::clone(c);
@@ -194,7 +194,7 @@ pub async fn process_dpi_groups(
                 }
                 Target::Studio => {
                     let rel = format!("{}@{}x.png", base_name, scale);
-                    let uri = match copy_to_studio(ctx, &rel, &bytes) {
+                    let uri = match copy_to_studio(ctx, &rel, &hash, &bytes) {
                         Ok(u) => u,
                         Err(e) => {
                             clear_progress_line();
@@ -209,28 +209,12 @@ pub async fn process_dpi_groups(
                             continue;
                         }
                     };
-                    let fallback_id = ctx
-                        .lockfile
-                        .entry(ctx.input_name, &base_name)
-                        .and_then(|e| e.dpi.get(&scale))
-                        .and_then(|v| v.id)
-                        .unwrap_or(0);
-                    ctx.lockfile.set_dpi_variant(
-                        ctx.input_name,
-                        &base_name,
-                        scale,
-                        crate::core::postsync::lockfile::DpiVariant {
-                            hash,
-                            id: (fallback_id != 0).then_some(fallback_id),
-                            studio_uri: Some(uri),
-                        },
-                    );
                     dispatched += 1;
                     progress("Copying", dispatched, total_variants, &base_name);
                     resolved
                         .entry(base_name.clone())
                         .or_default()
-                        .push((scale, fallback_id));
+                        .push((scale, AssetRef::Uri(uri)));
                 }
                 Target::Debug => {
                     let rel = format!("{}@{}x.png", base_name, scale);
@@ -254,20 +238,10 @@ pub async fn process_dpi_groups(
                         .and_then(|e| e.dpi.get(&scale))
                         .and_then(|v| v.id)
                         .unwrap_or(0);
-                    ctx.lockfile.set_dpi_variant(
-                        ctx.input_name,
-                        &base_name,
-                        scale,
-                        crate::core::postsync::lockfile::DpiVariant {
-                            hash,
-                            id: (fallback_id != 0).then_some(fallback_id),
-                            studio_uri: None,
-                        },
-                    );
                     resolved
                         .entry(base_name.clone())
                         .or_default()
-                        .push((scale, fallback_id));
+                        .push((scale, AssetRef::Id(fallback_id)));
                 }
             }
         }
@@ -281,13 +255,13 @@ pub async fn process_dpi_groups(
                     ctx.input_name,
                     &base_name,
                     scale,
-                    crate::core::postsync::lockfile::DpiVariant {
-                        hash,
-                        id: Some(id),
-                        studio_uri: None,
-                    },
+                    crate::core::postsync::lockfile::DpiVariant { hash, id: Some(id) },
                 );
-                resolved.entry(base_name).or_default().push((scale, id));
+                save_uploads(ctx);
+                resolved
+                    .entry(base_name)
+                    .or_default()
+                    .push((scale, AssetRef::Id(id)));
             }
             Ok(Err(e)) => {
                 clear_progress_line();
@@ -305,7 +279,7 @@ pub async fn process_dpi_groups(
     // 3 (cont). One dpi_group per base name, variants sorted ascending.
     for (base_name, variants) in resolved {
         let mut variants = variants;
-        variants.sort_unstable_by_key(|&(s, _)| s);
+        variants.sort_unstable_by_key(|(s, _)| *s);
         codegen_entries.push(CodegenEntry::dpi_group(base_name, variants));
     }
 
@@ -357,17 +331,10 @@ mod tests {
             crate::core::postsync::lockfile::DpiVariant {
                 hash: encoded_hash(&img2),
                 id: Some(64),
-                studio_uri: None,
             },
         );
-        let mut expected = std::collections::HashSet::new();
-        let mut ctx = super::super::dispatch::test_context(
-            "icons",
-            Target::Debug,
-            false,
-            &mut lockfile,
-            &mut expected,
-        );
+        let mut ctx =
+            super::super::dispatch::test_context("icons", Target::Debug, false, &mut lockfile);
         ctx.debug_sync = Some(Arc::new(ds));
 
         let mut codegen_entries: Vec<CodegenEntry> = Vec::new();
@@ -395,10 +362,53 @@ mod tests {
         assert_eq!(entry.name, "search");
         match &entry.kind {
             CodegenKind::DpiGroup { variants } => {
-                assert_eq!(variants, &vec![(1, 0), (2, 64)]);
+                assert_eq!(variants, &vec![(1, AssetRef::Id(0)), (2, AssetRef::Id(64))]);
             }
             other => panic!("expected DpiGroup, got {:?}", other),
         }
+    }
+
+    /// Regression: Studio syncs used to emit cloud IDs here, so new icons
+    /// showed up as `rbxassetid://0`.
+    #[test]
+    fn studio_target_emits_local_uris() {
+        let mut lockfile = crate::core::postsync::lockfile::Lockfile::default();
+        let mut ctx =
+            super::super::dispatch::test_context("icons", Target::Studio, false, &mut lockfile);
+        let content = tempdir().unwrap();
+        let config = crate::utils::config::StudioConfig {
+            studio_path: Some(content.path().to_string_lossy().into_owned()),
+            auto_route_version: false,
+        };
+        let image = |name: &str, size| pack::InputImage {
+            name: name.to_string(),
+            image: RgbaImage::new(size, size),
+            source_hash: name.to_string(),
+        };
+        let groups = DpiGroups::from([(
+            "search".to_string(),
+            vec![(1, image("search", 2)), (2, image("search@2x", 4))],
+        )]);
+
+        let mut entries = Vec::new();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let studio = crate::api::sync::studio::StudioSync::locate(Some(&config))
+                .await
+                .unwrap();
+            ctx.studio_sync = Some(Arc::new(studio));
+            process_dpi_groups(&mut ctx, groups, false, None, &mut entries).await
+        });
+
+        let CodegenKind::DpiGroup { variants } = &entries[0].kind else {
+            panic!("expected DpiGroup, got {:?}", entries[0].kind);
+        };
+        assert_eq!(variants.len(), 2);
+        for (_, asset_ref) in variants {
+            assert!(
+                matches!(asset_ref, AssetRef::Uri(uri) if uri.starts_with("rbxasset://.tungsten/"))
+            );
+        }
+        assert!(!lockfile.is_dirty());
     }
 
     #[test]
