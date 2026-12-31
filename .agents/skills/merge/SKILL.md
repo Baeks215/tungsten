@@ -24,8 +24,7 @@ been merged, and why.
 - `gh` can resolve to `upstream` in this clone. Pass `-R Baeks215/tungsten` to
   every `gh pr` and `gh run` command.
 - Never force-push, bypass checks, disable commit signing, or create or push
-  tags. Version tags publish releases (`.github/workflows/release.yml`,
-  `.github/workflows/publish.yml`).
+  tags. Version tags create GitHub releases (`.github/workflows/release.yml`).
 - Never stash, discard, or overwrite unrelated work.
 - AI instruction files may be committed. Never commit credentials, API keys, or
   machine-local settings such as `.claude/settings.local.json`.
@@ -123,7 +122,7 @@ cargo fmt --check
 RUSTFLAGS="-Dwarnings" cargo clippy --all-features --all-targets
 ```
 
-Other changes do not need them, matching the CI path filters. Allow long
+Other changes do not need them, though CI still runs on every PR. Allow long
 timeouts for the first build.
 
 For changes under `docs/**`, run `bun run build` in `docs/` if Bun and the
@@ -161,11 +160,10 @@ gh run list -R Baeks215/tungsten --branch <branch>
   must be satisfied. Failing, pending, missing, or unverifiable required checks
   block the merge. If the rules cannot be read, treat that as a blocker.
 - A failed check blocks the merge even if it is not required. Investigate it.
-- If optional checks are running, wait for them. The workflows use Blacksmith
-  runners, which may not be available to this repository. If optional checks
-  never appear, or stay queued for about 10 minutes without a runner, continue
-  on the local results and report that CI did not run and that only this
-  machine's operating system was tested.
+- If optional checks are running, wait for them. If they never appear, or stay
+  queued for about 10 minutes without a runner, continue on the local results
+  and report that CI did not run and that only this machine's operating system
+  was tested.
 
 ## 8. Merge
 

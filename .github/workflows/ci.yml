@@ -5,31 +5,20 @@ name: CI
 
 on:
   push:
+    branches: [main]
     paths:
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/**"
+  # No path filter: these jobs are required checks, and a skipped workflow
+  # would leave them pending and block the merge.
   pull_request:
-    paths:
-      - "src/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/**"
 
 jobs:
   build:
     name: Build and Test
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      matrix:
-        os:
-          [
-            blacksmith-2vcpu-ubuntu-2404,
-            blacksmith-4vcpu-windows-2025,
-            blacksmith-6vcpu-macos-latest,
-          ]
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -47,7 +36,7 @@ jobs:
 
   lint:
     name: Format & Clippy
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-Dwarnings"
 
