@@ -305,6 +305,8 @@ fn count_assets_in_dir(dir: &Path) -> interactive::AssetCounts {
                 counts.audio += 1;
             } else if ext_matches(ext, &["fbx", "gltf", "glb"]) {
                 counts.models += 1;
+            } else if ext.eq_ignore_ascii_case("mesh") {
+                counts.meshes += 1;
             } else if ext.eq_ignore_ascii_case("rbxm") || ext.eq_ignore_ascii_case("rbxmx") {
                 // Check if rbxm/rbxmx is animation
                 if let Ok(true) = crate::core::assets::asset::is_animation_file(&path) {

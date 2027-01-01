@@ -1,5 +1,6 @@
-//! CLI subcommands (init, migrate-lock, sync, test, watch).
+//! CLI subcommands (clean, init, migrate-lock, sync, test, watch).
 
+pub mod clean;
 pub mod init;
 pub mod migrate_lock;
 pub mod sync;

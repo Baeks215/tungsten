@@ -1,7 +1,6 @@
 //! Shared sync context and the cloud/studio/debug dispatch + upload-collection machinery
 //! used by every `process_*` routine.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::api::sync::debug::DebugSync;
 use crate::api::sync::roblox::Creator;
-use crate::api::sync::studio::StudioSync;
+use crate::api::sync::studio::{StudioSync, hashed_path};
 use crate::api::upload::{RobloxClient, UploadParams};
 use crate::core::assets::asset::AssetKind;
 use crate::core::postsync::codegen::{self, CodegenEntry};
@@ -51,10 +50,6 @@ pub struct SyncContext<'a> {
     pub studio_sync: Option<Arc<StudioSync>>,
     pub debug_sync: Option<Arc<DebugSync>>,
     pub lockfile: &'a mut Lockfile,
-    /// Files copied into the Studio folder, shared across all inputs so
-    /// stale-file cleanup after the run keeps the union of every input's
-    /// output (not just the last input's).
-    pub studio_expected_files: &'a mut HashSet<String>,
     pub semaphore: Arc<Semaphore>,
     pub codegen: ResolvedCodegen,
     /// Explicit asset-type override for this input (None = derive from kind).
@@ -76,7 +71,6 @@ impl<'a> SyncContext<'a> {
         studio_sync: &Option<Arc<StudioSync>>,
         debug_sync: &Option<Arc<DebugSync>>,
         lockfile: &'a mut Lockfile,
-        studio_expected_files: &'a mut HashSet<String>,
         max_concurrent_uploads: usize,
         codegen: ResolvedCodegen,
         asset_type_override: Option<String>,
@@ -92,7 +86,6 @@ impl<'a> SyncContext<'a> {
             studio_sync: studio_sync.clone(),
             debug_sync: debug_sync.clone(),
             lockfile,
-            studio_expected_files,
             semaphore: Arc::new(Semaphore::new(max_concurrent_uploads.max(1))),
             codegen,
             asset_type_override,
@@ -106,9 +99,12 @@ impl<'a> SyncContext<'a> {
 /// dispatches; shared values live on [`SyncContext`].
 pub struct DispatchPhase<'a, 'ctx> {
     pub ctx: &'a mut SyncContext<'ctx>,
-    pub upload_tasks: JoinSet<Result<(String, u64, String)>>,
+    pub upload_tasks: JoinSet<Result<UploadedAsset>>,
     pub total: usize,
     pub dispatched: usize,
+    /// Uploaded assets whose source is unchanged but which would now be
+    /// processed differently. They keep their ID.
+    pub outdated: Vec<String>,
 }
 
 impl<'a, 'ctx> DispatchPhase<'a, 'ctx> {
@@ -118,19 +114,24 @@ impl<'a, 'ctx> DispatchPhase<'a, 'ctx> {
             upload_tasks: JoinSet::new(),
             total,
             dispatched: 0,
+            outdated: Vec::new(),
         }
     }
 }
 
-/// Copy an asset into the Studio sync folder, recording it as an expected
-/// file for stale-file cleanup. Returns the `rbxasset://` URI.
-pub fn copy_to_studio(ctx: &mut SyncContext, rel: &str, bytes: &[u8]) -> Result<String> {
+/// Copy an asset into the Studio sync folder under a name that includes
+/// `hash`. Returns the `rbxasset://` URI.
+pub fn copy_to_studio(
+    ctx: &mut SyncContext,
+    rel: &str,
+    hash: &str,
+    bytes: &[u8],
+) -> Result<String> {
     let Some(ss) = &ctx.studio_sync else {
         return Ok(String::new());
     };
-    let uri = ss.copy_asset(rel, bytes)?;
+    let uri = ss.copy_asset(&hashed_path(rel, hash), bytes)?;
     crate::utils::trace::mark_first_write();
-    ctx.studio_expected_files.insert(rel.to_string());
     Ok(uri)
 }
 
@@ -141,6 +142,15 @@ pub fn copy_to_debug(ctx: &mut SyncContext, rel: &str, bytes: &[u8]) -> Result<(
         crate::utils::trace::mark_first_write();
     }
     Ok(())
+}
+
+/// Save finished uploads right away, so an interrupted sync doesn't upload
+/// them again. The save at the end of the run retries and counts failures.
+pub fn save_uploads(ctx: &mut SyncContext) {
+    if let Err(e) = ctx.lockfile.save() {
+        clear_progress_line();
+        log!(warn, "Failed to save lockfile: {}", e);
+    }
 }
 
 /// A fully-prepared asset ready for the target dispatch step. Each sync mode
@@ -173,9 +183,18 @@ pub struct PendingAsset {
     pub studio_needs_upload: bool,
 }
 
+/// A finished cloud upload: what the lockfile and codegen need to record it.
+pub struct UploadedAsset {
+    name: String,
+    mime: &'static str,
+    source_hash: String,
+    hash: String,
+    id: u64,
+}
+
 /// Spawn a concurrent cloud upload task for a prepared asset.
 ///
-/// The task resolves to `(name, asset_id, hash)` so the caller can update the
+/// The task resolves to an [`UploadedAsset`] so the caller can update the
 /// lockfile and push a codegen entry once the upload completes. `Bytes` clone
 /// is a reference-count bump, so the payload is not copied for the task.
 pub fn spawn_cloud_upload(
@@ -201,6 +220,7 @@ pub fn spawn_cloud_upload(
     let kind = asset.kind;
     let asset_type_override = asset.asset_type_override.clone();
     let name = asset.name.clone();
+    let source_hash = asset.source_hash.clone();
     let hash = asset.hash.clone();
     phase.upload_tasks.spawn(async move {
         let _permit = semaphore.acquire_owned().await;
@@ -216,12 +236,19 @@ pub fn spawn_cloud_upload(
             })
             .await
             .with_context(|| format!("Failed to upload \"{}\"", name))?;
-        Ok((name, id, hash))
+        Ok(UploadedAsset {
+            name,
+            mime: kind.mime(),
+            source_hash,
+            hash,
+            id,
+        })
     });
 }
 
 /// Drain an upload `JoinSet`, updating the lockfile, progress bar and codegen
-/// entries. Failures are counted on `phase.ctx.errors`.
+/// entries. Failures are counted on `phase.ctx.errors`. Ends the phase by
+/// reporting its outdated assets.
 pub async fn collect_upload_results(
     phase: &mut DispatchPhase<'_, '_>,
     codegen_entries: &mut Vec<CodegenEntry>,
@@ -230,17 +257,25 @@ pub async fn collect_upload_results(
     while let Some(res) = phase.upload_tasks.join_next().await {
         completed += 1;
         match res {
-            Ok(Ok((name, id, _hash))) => {
+            Ok(Ok(asset)) => {
                 let ctx = &mut phase.ctx;
                 let input = ctx.input_name;
-                ctx.lockfile.set_id(input, &name, id);
+                ctx.lockfile.upsert_plain(
+                    input,
+                    &asset.name,
+                    asset.mime,
+                    &asset.source_hash,
+                    &asset.hash,
+                    asset.id,
+                );
+                save_uploads(ctx);
                 progress(
                     "Uploading",
                     phase.dispatched + completed,
                     phase.total,
-                    &name,
+                    &asset.name,
                 );
-                codegen_entries.push(CodegenEntry::asset_id(name, id));
+                codegen_entries.push(CodegenEntry::asset_id(asset.name, asset.id));
             }
             Ok(Err(e)) => {
                 clear_progress_line();
@@ -254,6 +289,19 @@ pub async fn collect_upload_results(
             }
         }
     }
+
+    if !phase.outdated.is_empty() {
+        phase.outdated.sort_unstable();
+        clear_progress_line();
+        log!(
+            warn,
+            "{} asset(s) in \"{}\" were uploaded with different processing settings and keep their old version: {}\n  \
+             To upload one again, delete its `id` line from tungsten.lock",
+            phase.outdated.len(),
+            phase.ctx.input_name,
+            phase.outdated.join(", ")
+        );
+    }
 }
 
 /// Centralized target dispatch for a single prepared asset: handles dry-run,
@@ -261,25 +309,13 @@ pub async fn collect_upload_results(
 /// the resulting codegen entry (or, for cloud uploads, defers it until the
 /// upload completes and `collect_upload_results` runs).
 ///
-/// The lockfile entry (kind/source_hash/hash/packable) is upserted first so
-/// every target branch — including cache hits — sees a current entry.
+/// Only the cloud target writes to the lockfile, and only once an asset has an
+/// ID for its current source.
 pub fn dispatch_asset(
     asset: PendingAsset,
     phase: &mut DispatchPhase<'_, '_>,
     codegen_entries: &mut Vec<CodegenEntry>,
 ) {
-    if !phase.ctx.dry_run {
-        let input = phase.ctx.input_name;
-        phase.ctx.lockfile.upsert_plain(
-            input,
-            &asset.name,
-            asset.kind.mime(),
-            &asset.source_hash,
-            &asset.hash,
-            false,
-        );
-    }
-
     if phase.ctx.dry_run {
         phase.dispatched += 1;
         progress(
@@ -299,14 +335,19 @@ pub fn dispatch_asset(
             if asset.studio_needs_upload {
                 // Models and Animations cannot be synced to Studio without
                 // having been uploaded first.
-                let uri = match phase
-                    .ctx
-                    .lockfile
-                    .entry(phase.ctx.input_name, &asset.name)
-                    .and_then(|e| e.id)
-                    .map(|id| format!("rbxassetid://{id}"))
-                {
-                    Some(uri) => uri,
+                let entry = phase.ctx.lockfile.entry(phase.ctx.input_name, &asset.name);
+                let uri = match entry.and_then(|e| e.id) {
+                    Some(id) => {
+                        if entry.is_some_and(|e| e.source_hash != asset.source_hash) {
+                            clear_progress_line();
+                            log!(
+                                warn,
+                                "\"{}\" changed since it was uploaded, so Studio will show the old version until you run `tungsten sync cloud`",
+                                asset.name
+                            );
+                        }
+                        format!("rbxassetid://{id}")
+                    }
                     None => {
                         clear_progress_line();
                         log!(
@@ -318,10 +359,6 @@ pub fn dispatch_asset(
                         return;
                     }
                 };
-                phase
-                    .ctx
-                    .lockfile
-                    .set_studio_uri(phase.ctx.input_name, &asset.name, uri.clone());
                 progress(
                     "Copying",
                     phase.dispatched,
@@ -332,7 +369,8 @@ pub fn dispatch_asset(
                 return;
             }
 
-            let uri = match copy_to_studio(phase.ctx, &asset.studio_rel, &asset.bytes) {
+            let uri = match copy_to_studio(phase.ctx, &asset.studio_rel, &asset.hash, &asset.bytes)
+            {
                 Ok(u) => u,
                 Err(e) => {
                     clear_progress_line();
@@ -341,10 +379,6 @@ pub fn dispatch_asset(
                     return;
                 }
             };
-            phase
-                .ctx
-                .lockfile
-                .set_studio_uri(phase.ctx.input_name, &asset.name, uri.clone());
             progress(
                 "Copying",
                 phase.dispatched,
@@ -377,18 +411,18 @@ pub fn dispatch_asset(
             codegen_entries.push(CodegenEntry::asset_id(asset.name, fallback));
         }
         Target::Cloud => {
-            let cache_hit = phase
-                .ctx
-                .lockfile
-                .entry(phase.ctx.input_name, &asset.name)
-                .is_some_and(|e| e.source_hash == asset.source_hash && e.id.is_some());
-            if cache_hit {
-                let cached_id = phase
-                    .ctx
-                    .lockfile
-                    .entry(phase.ctx.input_name, &asset.name)
-                    .and_then(|e| e.id)
-                    .unwrap_or(0);
+            let cached_id = phase.ctx.lockfile.cached_plain_id(
+                phase.ctx.input_name,
+                &asset.name,
+                &asset.source_hash,
+            );
+            if let Some(cached_id) = cached_id {
+                // The stored hash stays that of the uploaded version, so this
+                // is reported on every sync until the asset is uploaded again.
+                let uploaded = phase.ctx.lockfile.entry(phase.ctx.input_name, &asset.name);
+                if uploaded.is_some_and(|e| e.hash.as_deref() != Some(asset.hash.as_str())) {
+                    phase.outdated.push(asset.name.clone());
+                }
                 clear_progress_line();
                 log!(
                     debug,
@@ -429,7 +463,6 @@ pub fn test_context<'a>(
     target: Target,
     dry_run: bool,
     lockfile: &'a mut Lockfile,
-    studio_expected_files: &'a mut HashSet<String>,
 ) -> SyncContext<'a> {
     use crate::api::sync::roblox::UserCreator;
     SyncContext {
@@ -445,7 +478,6 @@ pub fn test_context<'a>(
         studio_sync: None,
         debug_sync: None,
         lockfile,
-        studio_expected_files,
         semaphore: Arc::new(Semaphore::new(4)),
         codegen: ResolvedCodegen {
             style: "flat".to_string(),
@@ -455,5 +487,117 @@ pub fn test_context<'a>(
         },
         asset_type_override: None,
         errors: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::assets::asset::ImageFormat;
+
+    fn icon(source_hash: &str) -> PendingAsset {
+        PendingAsset {
+            name: "icon".into(),
+            path: "icon.png".into(),
+            bytes: Bytes::from_static(b"png"),
+            source_hash: source_hash.into(),
+            hash: format!("processed-{source_hash}"),
+            kind: AssetKind::Image(ImageFormat::Png),
+            display_name: "icon".into(),
+            description: String::new(),
+            asset_type_override: None,
+            upload_name: None,
+            studio_rel: "icon.png".into(),
+            debug_rel: "icon.png".into(),
+            studio_needs_upload: false,
+        }
+    }
+
+    /// Dispatches `asset` against a lockfile where `icon` was uploaded from
+    /// source "old" as ID 111. Returns the lockfile and the generated ref.
+    fn dispatch(target: Target, asset: PendingAsset) -> (Lockfile, codegen::AssetRef) {
+        let mut lockfile = Lockfile::default();
+        lockfile.upsert_plain("icons", "icon", "image/png", "old", "processed-old", 111);
+        let mut entries = Vec::new();
+        let mut ctx = test_context("icons", target, false, &mut lockfile);
+        dispatch_asset(asset, &mut DispatchPhase::new(&mut ctx, 1), &mut entries);
+        (lockfile, entries.remove(0).asset_ref)
+    }
+
+    #[test]
+    fn unchanged_asset_reuses_its_cloud_id() {
+        let (_, asset_ref) = dispatch(Target::Cloud, icon("old"));
+        assert_eq!(asset_ref, codegen::AssetRef::Id(111));
+    }
+
+    /// Changed settings keep the ID, but are reported on every sync.
+    #[test]
+    fn reprocessed_asset_keeps_its_id_and_is_reported() {
+        let mut lockfile = Lockfile::default();
+        lockfile.upsert_plain("icons", "icon", "image/png", "old", "other settings", 111);
+        lockfile.upsert_plain("icons", "same", "image/png", "old", "processed-old", 112);
+        let mut ctx = test_context("icons", Target::Cloud, false, &mut lockfile);
+        for _ in 0..2 {
+            let mut entries = Vec::new();
+            let mut phase = DispatchPhase::new(&mut ctx, 2);
+            dispatch_asset(icon("old"), &mut phase, &mut entries);
+            let same = PendingAsset {
+                name: "same".into(),
+                ..icon("old")
+            };
+            dispatch_asset(same, &mut phase, &mut entries);
+            assert_eq!(phase.outdated, ["icon"]);
+            assert_eq!(entries[0].asset_ref, codegen::AssetRef::Id(111));
+        }
+    }
+
+    /// Regression: the new hash used to be stored before the cache check, so
+    /// edited assets were never uploaded again. Without a client, an asset
+    /// that needs uploading resolves to 0.
+    #[test]
+    fn edited_asset_is_uploaded_again() {
+        let (lockfile, asset_ref) = dispatch(Target::Cloud, icon("new"));
+        assert_eq!(asset_ref, codegen::AssetRef::Id(0));
+        assert_eq!(lockfile.entry("icons", "icon").unwrap().source_hash, "old");
+    }
+
+    #[test]
+    fn local_targets_leave_the_lockfile_alone() {
+        for target in [Target::Studio, Target::Debug] {
+            let (lockfile, _) = dispatch(target, icon("new"));
+            let entry = lockfile.entry("icons", "icon").unwrap();
+            assert_eq!(entry.source_hash, "old");
+            assert_eq!(entry.hash.as_deref(), Some("processed-old"));
+        }
+    }
+
+    /// Regression: the lockfile used to be saved only after every input, so
+    /// interrupting a sync lost the IDs of finished uploads.
+    #[test]
+    #[serial_test::serial]
+    fn finished_uploads_are_saved_right_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+
+        let mut lockfile = Lockfile::default();
+        let mut ctx = test_context("icons", Target::Cloud, false, &mut lockfile);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut phase = DispatchPhase::new(&mut ctx, 1);
+            phase.upload_tasks.spawn(async {
+                Ok(UploadedAsset {
+                    name: "icon".into(),
+                    mime: "image/png",
+                    source_hash: "source".into(),
+                    hash: "hash".into(),
+                    id: 7,
+                })
+            });
+            collect_upload_results(&mut phase, &mut Vec::new()).await;
+        });
+        let saved = Lockfile::load();
+        std::env::set_current_dir(prev).unwrap();
+
+        assert_eq!(saved.unwrap().entry("icons", "icon").unwrap().id, Some(7));
     }
 }

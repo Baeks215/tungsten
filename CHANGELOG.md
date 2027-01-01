@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Roblox `.mesh` files can be synced to Studio, or uploaded as Mesh assets with the `cloud` target
+- `cloud` syncs list assets that were uploaded with different processing settings (such as `svg_scale` or audio loudness). They still keep their ID; delete an asset's `id` line in `tungsten.lock` to upload it again
+- `tungsten clean` removes the current checkout's asset copies from Studio's content folder, and `tungsten clean --all` removes every project's
+
+### Changed
+
+- Each checkout now syncs to its own Studio folder, `content/.tungsten/<project>_<path hash>/`, so parallel worktrees no longer overwrite each other's assets. Folders not synced for 7 days are removed automatically. Old `.tungsten_<project>` folders are left in place and can be deleted by hand
+- Studio copies have a content hash in their file name, so Studio picks up edited assets
+- Only the `cloud` target writes to `tungsten.lock`. It no longer stores `studio_uri`, and existing ones are dropped on the next `cloud` sync
+
+### Fixed
+
+- Edited assets that had already been uploaded were never uploaded again. An asset edited and synced with an earlier v4 version may still have its old ID in `tungsten.lock`; delete its `id` line to upload it again
+- `@2x`/`@3x` icons showed up as `rbxassetid://0` after a Studio sync if they hadn't been uploaded
+- `--dry-run` no longer overwrites generated code or the lockfile
+- Inputs that mix images with audio, models or meshes only had the images in their generated code
+- Interrupting a `cloud` sync lost the IDs of finished uploads, so they were uploaded again. The lockfile is now saved after each upload
+- `studio` syncs warn when a model or animation changed since it was uploaded, instead of silently showing the old version
+- `debug` syncs use the asset ID of packed spritesheets that were already uploaded
+- `migrate-lock` no longer counts entries without an asset ID as migrated
+
 ## [4.0.0-rc.1]
 
 ### Breaking

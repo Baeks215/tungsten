@@ -20,7 +20,7 @@ pub struct Lockfile {
     pub(crate) dirty: bool,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Default, Clone, PartialEq)]
 pub struct LockfileEntry {
     /// mime, e.g. "image/png"
     pub kind: String,
@@ -32,8 +32,6 @@ pub struct LockfileEntry {
     #[serde(default)]
     pub id: Option<u64>,
     #[serde(default)]
-    pub studio_uri: Option<String>,
-    #[serde(default)]
     pub packable: bool,
     /// sprite position inside its sheet; `sheet` is the 0-based sheet index
     #[serde(default)]
@@ -43,7 +41,7 @@ pub struct LockfileEntry {
     pub dpi: BTreeMap<u8, DpiVariant>,
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, PartialEq)]
 pub struct Slice {
     pub sheet: u32,
     pub x: u32,
@@ -52,13 +50,11 @@ pub struct Slice {
     pub height: u32,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Default, Clone, PartialEq)]
 pub struct DpiVariant {
     pub hash: String,
     #[serde(default)]
     pub id: Option<u64>,
-    #[serde(default)]
-    pub studio_uri: Option<String>,
 }
 
 /// Parse just the `version` key from lockfile TOML.
@@ -115,6 +111,33 @@ impl Lockfile {
             }
         }
         Self::load_from(new)
+    }
+
+    /// Like [`Lockfile::load`], but never writes to the project: an old
+    /// lockfile is migrated in a temporary copy.
+    pub fn load_read_only() -> Result<Self> {
+        let path = [LOCKFILE_PATH, LEGACY_LOCKFILE_PATH]
+            .map(Path::new)
+            .into_iter()
+            .find(|p| p.exists());
+        let Some(path) = path else {
+            return Self::load_from(Path::new(LOCKFILE_PATH));
+        };
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Could not read \"{}\"", path.display()))?;
+        if lockfile_version(&content).is_ok_and(|v| v < LOCKFILE_VERSION) {
+            log!(
+                warn,
+                "\"{}\" is in an old format, run `tungsten migrate-lock` to upgrade it",
+                path.display()
+            );
+            let dir = tempfile::tempdir().context("Could not create a temporary folder")?;
+            let copy = dir.path().join(LOCKFILE_PATH);
+            std::fs::write(&copy, content)
+                .with_context(|| format!("Could not write \"{}\"", copy.display()))?;
+            return Self::load_from(&copy);
+        }
+        Self::load_from(path)
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -186,7 +209,9 @@ impl Lockfile {
             })?
         };
 
-        lf.dirty = false;
+        // Older versions stored machine-specific Studio paths; rewrite the file
+        // without them on the next save.
+        lf.dirty = content.contains("studio_uri = ");
         Ok(lf)
     }
 
@@ -229,7 +254,16 @@ impl Lockfile {
             })
     }
 
-    /// Plain (non-packed, non-DPI) asset: full entry minus id/studio_uri.
+    /// Cloud ID of a plain asset, if it was uploaded from this same source.
+    /// Sprites are excluded: their ID belongs to the whole sheet.
+    pub fn cached_plain_id(&self, input: &str, name: &str, source_hash: &str) -> Option<u64> {
+        self.entry(input, name)
+            .filter(|e| e.source_hash == source_hash && e.slice.is_none())
+            .and_then(|e| e.id)
+    }
+
+    /// Plain (non-packed, non-DPI) asset. Hashes and ID are always written
+    /// together: a new hash next to an old ID would hide a needed upload.
     pub fn upsert_plain(
         &mut self,
         input: &str,
@@ -237,26 +271,23 @@ impl Lockfile {
         kind: &str,
         source_hash: &str,
         hash: &str,
-        packable: bool,
+        id: u64,
     ) {
+        let entry = LockfileEntry {
+            kind: kind.to_string(),
+            source_hash: source_hash.to_string(),
+            hash: Some(hash.to_string()),
+            id: Some(id),
+            ..Default::default()
+        };
         let e = self.entry_mut(input, name);
-        e.kind = kind.to_string();
-        e.source_hash = source_hash.to_string();
-        e.hash = Some(hash.to_string());
-        e.packable = packable;
+        if *e != entry {
+            *e = entry;
+            self.dirty = true;
+        }
     }
 
-    pub fn set_id(&mut self, input: &str, name: &str, id: u64) {
-        self.entry_mut(input, name).id = Some(id);
-        self.dirty = true;
-    }
-
-    pub fn set_studio_uri(&mut self, input: &str, name: &str, uri: String) {
-        self.entry_mut(input, name).studio_uri = Some(uri);
-        self.dirty = true;
-    }
-
-    /// Sprite inside a packed sheet: shares the sheet's hash/id/uri; the
+    /// Sprite inside a packed sheet: shares the sheet's hash/id; the
     /// `slice` is what makes it unique.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_sprite(
@@ -266,8 +297,7 @@ impl Lockfile {
         kind: &str,
         source_hash: &str,
         sheet_hash: &str,
-        sheet_id: Option<u64>,
-        sheet_uri: Option<String>,
+        sheet_id: u64,
         slice: Slice,
     ) {
         let e = self.entry_mut(input, name);
@@ -276,12 +306,7 @@ impl Lockfile {
         e.hash = Some(sheet_hash.to_string());
         e.packable = true;
         e.slice = Some(slice);
-        if sheet_id.is_some() {
-            e.id = sheet_id;
-        }
-        if sheet_uri.is_some() {
-            e.studio_uri = sheet_uri;
-        }
+        e.id = Some(sheet_id);
         self.dirty = true;
     }
 
@@ -298,8 +323,10 @@ impl Lockfile {
         e.kind = kind.to_string();
         e.source_hash = source_hash.to_string();
         e.packable = packable;
-        // A regrouped input may no longer be a DPI group.
+        // The asset may have been a plain image or sprite before.
         e.hash = None;
+        e.id = None;
+        e.slice = None;
         self.dirty = true;
     }
 
@@ -339,9 +366,6 @@ fn render(lf: &Lockfile) -> String {
             if let Some(id) = e.id {
                 out.push_str(&format!("id = {id}\n"));
             }
-            if let Some(uri) = &e.studio_uri {
-                out.push_str(&format!("studio_uri = {}\n", toml_str(uri)));
-            }
             if let Some(s) = &e.slice {
                 out.push_str(&format!(
                     "slice = {{ sheet = {}, x = {}, y = {}, width = {}, height = {} }}\n",
@@ -360,9 +384,6 @@ fn render(lf: &Lockfile) -> String {
                     out.push_str(&format!("{} = {{ hash = {}", scale, toml_str(&v.hash)));
                     if let Some(id) = v.id {
                         out.push_str(&format!(", id = {id}"));
-                    }
-                    if let Some(uri) = &v.studio_uri {
-                        out.push_str(&format!(", studio_uri = {}", toml_str(uri)));
                     }
                     out.push_str(" }\n");
                 }
@@ -433,9 +454,8 @@ mod tests {
     fn upsert_plain_roundtrip() {
         let mut lf = Lockfile::default();
         assert!(!lf.is_dirty());
-        lf.upsert_plain("icons", "icons/a", "image/png", "src", "hash", false);
+        lf.upsert_plain("icons", "icons/a", "image/png", "src", "hash", 42);
         assert!(lf.is_dirty());
-        lf.set_id("icons", "icons/a", 42);
 
         let e = lf.entry("icons", "icons/a").unwrap();
         assert_eq!(e.kind, "image/png");
@@ -443,6 +463,36 @@ mod tests {
         assert_eq!(e.hash.as_deref(), Some("hash"));
         assert_eq!(e.id, Some(42));
         assert!(!e.packable);
+
+        assert_eq!(lf.cached_plain_id("icons", "icons/a", "src"), Some(42));
+        assert_eq!(lf.cached_plain_id("icons", "icons/a", "edited"), None);
+    }
+
+    /// Locks written before Studio syncs stopped using the lockfile carry `studio_uri`; it is dropped.
+    #[test]
+    fn studio_uris_are_dropped_from_old_lockfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tungsten.lock");
+        std::fs::write(
+            &path,
+            r#"version = 3
+
+[inputs.images.a]
+kind = "image/png"
+source_hash = "s"
+hash = "h"
+id = 5
+studio_uri = "rbxasset://.tungsten_wt/a.png"
+packable = false
+"#,
+        )
+        .unwrap();
+        let mut lf = Lockfile::load_from(&path).unwrap();
+        lf.save_to(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("studio_uri"));
+        assert!(saved.contains("id = 5"));
+        assert!(!Lockfile::load_from(&path).unwrap().is_dirty());
     }
 
     #[test]
@@ -454,8 +504,7 @@ mod tests {
             "image/png",
             "src",
             "sheethash",
-            Some(7),
-            Some("rbxasset://sheet".to_string()),
+            7,
             Slice {
                 sheet: 0,
                 x: 4,
@@ -482,7 +531,6 @@ mod tests {
             DpiVariant {
                 hash: "h2".into(),
                 id: Some(9),
-                studio_uri: None,
             },
         );
         let e = lf.entry("icons", "icons/settings").unwrap();
@@ -497,8 +545,7 @@ mod tests {
             version: 3,
             ..Default::default()
         };
-        lf.upsert_plain("images", "hello", "image/png", "sh", "h", false);
-        lf.set_id("images", "hello", 5);
+        lf.upsert_plain("images", "hello", "image/png", "sh", "h", 5);
         lf.upsert_dpi_parent("icons", "icons/settings", "image/png", "sh", true);
         lf.set_dpi_variant(
             "icons",
@@ -507,7 +554,6 @@ mod tests {
             DpiVariant {
                 hash: "v1".into(),
                 id: Some(1),
-                studio_uri: None,
             },
         );
         lf.set_dpi_variant(
@@ -517,7 +563,6 @@ mod tests {
             DpiVariant {
                 hash: "v2".into(),
                 id: Some(2),
-                studio_uri: None,
             },
         );
 
@@ -541,8 +586,7 @@ mod tests {
             "image/png",
             "src",
             "sheethash",
-            Some(6),
-            Some("rbxasset://s".to_string()),
+            6,
             Slice {
                 sheet: 0,
                 x: 0,
@@ -559,7 +603,6 @@ mod tests {
             DpiVariant {
                 hash: "h1".into(),
                 id: Some(9),
-                studio_uri: Some("rbxasset://1".into()),
             },
         );
 
@@ -572,14 +615,13 @@ source_hash = "src"
 packable = true
 
 [inputs.images."icons/settings".dpi]
-1 = { hash = "h1", id = 9, studio_uri = "rbxasset://1" }
+1 = { hash = "h1", id = 9 }
 
 [inputs.images."pack-these/a.png"]
 kind = "image/png"
 source_hash = "src"
 hash = "sheethash"
 id = 6
-studio_uri = "rbxasset://s"
 slice = { sheet = 0, x = 0, y = 0, width = 128, height = 128 }
 packable = true
 "#;

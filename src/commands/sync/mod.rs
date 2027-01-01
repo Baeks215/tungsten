@@ -9,8 +9,6 @@ pub mod packed;
 pub mod paths;
 pub mod raw;
 
-use std::collections::HashSet;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,6 +27,7 @@ use crate::utils::config::Config;
 use crate::utils::env::resolve_api_key;
 use crate::utils::logger::{clear_progress_line, progress};
 
+use codegen_write::{seed_web_assets, write_codegen};
 use dispatch::{ResolvedCodegen, SyncContext};
 use individual::process_individual;
 use packed::process_packed;
@@ -78,7 +77,12 @@ pub async fn run(
         max_concurrent_uploads
     );
 
-    let mut lockfile = Lockfile::load().context("Failed to load lockfile")?;
+    let mut lockfile = if target == Target::Cloud && !dry_run {
+        Lockfile::load()
+    } else {
+        Lockfile::load_read_only()
+    }
+    .context("Failed to load lockfile")?;
     crate::utils::trace::mark("lockfile loaded");
 
     if dry_run {
@@ -104,13 +108,8 @@ pub async fn run(
     };
 
     let studio_sync: Option<Arc<StudioSync>> = if target == Target::Studio && !dry_run {
-        let studio_path = config.studio.as_ref().and_then(|s| s.studio_path.clone());
-        let auto_route_version = config
-            .studio
-            .as_ref()
-            .map(|s| s.auto_route_version)
-            .unwrap_or(false);
-        match StudioSync::new(studio_path, auto_route_version).await {
+        let located = StudioSync::locate(config.studio.as_ref()).await;
+        match located.and_then(|s| s.prepare().map(|()| s)) {
             Ok(s) => {
                 log!(info, "Studio sync folder: {}", s.sync_path().display());
                 Some(Arc::new(s))
@@ -141,10 +140,6 @@ pub async fn run(
 
     let creator = make_creator(config)?;
     crate::utils::trace::mark("target syncers ready");
-
-    // Accumulates every file copied into the Studio folder, across all
-    // inputs; stale-file cleanup after the run removes anything not here.
-    let mut studio_expected_files = HashSet::new();
 
     // Global codegen defaults (per-input overrides live on each `InputConfig`).
     let codegen_cfg = config.codegen.as_ref();
@@ -202,38 +197,53 @@ pub async fn run(
                     .unwrap_or(false)
         });
 
+        let asset_type_override =
+            resolve_asset_type_override(input.asset_type.as_deref()).map(|s| s.to_string());
+        let mut ctx = SyncContext::new(
+            input_name,
+            &base_path,
+            &input.output_path,
+            target,
+            dry_run,
+            &creator,
+            &client,
+            &studio_sync,
+            &debug_sync,
+            &mut lockfile,
+            max_concurrent_uploads,
+            codegen.clone(),
+            asset_type_override,
+        );
+
+        // Both passes below add to one module, written once at the end.
+        let mut codegen_entries = Vec::new();
+        seed_web_assets(
+            &input.web,
+            &base_path,
+            codegen.strip_extension,
+            codegen.strip_whitespace,
+            &mut codegen_entries,
+        );
+        let mut write_module = false;
+
         // Non-image assets (audio, models)
         if !other_paths.is_empty() {
-            let asset_type_override =
-                resolve_asset_type_override(input.asset_type.as_deref()).map(|s| s.to_string());
-            let mut ctx = SyncContext::new(
-                input_name,
-                &base_path,
-                &input.output_path,
-                target,
-                dry_run,
-                &creator,
-                &client,
-                &studio_sync,
-                &debug_sync,
-                &mut lockfile,
-                &mut studio_expected_files,
-                max_concurrent_uploads,
-                codegen.clone(),
-                asset_type_override,
-            );
-            total_errors += process_raw(
+            process_raw(
                 &mut ctx,
                 other_paths,
                 compress_opts_ref,
                 audio_opts_ref,
-                &input.web,
+                &mut codegen_entries,
             )
             .await;
+            write_module = true;
         }
 
         // Image assets
-        if !image_paths.is_empty() {
+        'images: {
+            if image_paths.is_empty() {
+                break 'images;
+            }
             let (svg_paths, raster_paths): (Vec<&PathBuf>, Vec<&PathBuf>) =
                 image_paths.iter().partition(|p| {
                     p.extension()
@@ -244,26 +254,7 @@ pub async fn run(
             let svg_paths_owned: Vec<PathBuf> = svg_paths.into_iter().cloned().collect();
             let raster_paths_owned: Vec<PathBuf> = raster_paths.into_iter().cloned().collect();
 
-            let asset_type_override =
-                resolve_asset_type_override(input.asset_type.as_deref()).map(|s| s.to_string());
-            let mut ctx = SyncContext::new(
-                input_name,
-                &base_path,
-                &input.output_path,
-                target,
-                dry_run,
-                &creator,
-                &client,
-                &studio_sync,
-                &debug_sync,
-                &mut lockfile,
-                &mut studio_expected_files,
-                max_concurrent_uploads,
-                codegen.clone(),
-                asset_type_override,
-            );
-
-            let errs = if input.packable.unwrap_or(false) {
+            if input.packable.unwrap_or(false) {
                 // Packed: every image must be decoded up front for bin-packing
                 // and atlas compositing (decode concurrency is chunk-bounded in
                 // `pack::load_images`).
@@ -272,8 +263,8 @@ pub async fn run(
                         Ok(f) => f,
                         Err(e) => {
                             log!(warn, "Invalid cell_fit for \"{}\": {}", input_name, e);
-                            total_errors += 1;
-                            continue;
+                            ctx.errors += 1;
+                            break 'images;
                         }
                     };
                     Some(pack::UniformOptions {
@@ -357,8 +348,8 @@ pub async fn run(
                     Ok(imgs) => imgs,
                     Err(e) => {
                         log!(warn, "Failed to load images for \"{}\": {}", input_name, e);
-                        total_errors += 1;
-                        continue;
+                        ctx.errors += 1;
+                        break 'images;
                     }
                 };
                 images.extend(svg_images);
@@ -369,7 +360,7 @@ pub async fn run(
                         "No images could be loaded for \"{}\" — skipping",
                         input_name
                     );
-                    continue;
+                    break 'images;
                 }
 
                 let sheet_meta = load_input_meta(&base_path);
@@ -380,87 +371,53 @@ pub async fn run(
                     compress_opts_ref,
                     bleed,
                     uniform.as_ref(),
-                    &input.web,
+                    &mut codegen_entries,
                 )
-                .await
+                .await;
+                write_module = true;
             } else {
                 // Individual: SVGs stay on disk and are rasterized lazily inside
                 // the processor (alongside the parallel decode/encode pass), so
                 // the first asset is written as soon as the first image is ready
                 // instead of after every SVG is rasterized.
-                process_individual(
+                write_module |= process_individual(
                     &mut ctx,
                     svg_paths_owned,
                     raster_paths_owned,
                     compress_opts_ref,
                     bleed,
                     input.svg_scale,
-                    &input.web,
+                    &mut codegen_entries,
                 )
-                .await
-            };
-            total_errors += errs;
+                .await;
+            }
         }
+
+        if write_module {
+            write_codegen(&mut ctx, codegen_entries);
+        }
+        total_errors += ctx.errors;
     }
 
-    if let Err(e) = lockfile.save() {
+    // Only uploads change the lockfile, so local targets leave it untouched.
+    if target == Target::Cloud
+        && !dry_run
+        && let Err(e) = lockfile.save()
+    {
         log!(warn, "Failed to save lockfile: {}", e);
         total_errors += 1;
     }
 
-    // Cleanup stale files in Studio sync folder (only for Studio target)
-    if target == Target::Studio
-        && let Some(studio_sync) = &studio_sync
-    {
-        let expected_files = studio_expected_files.clone();
-        let sync_path = studio_sync.sync_path().to_path_buf();
-
-        // Directory walk + stale-file removal off the async runtime (S3).
+    if let Some(studio_sync) = studio_sync {
+        let modules: Vec<String> = config
+            .inputs
+            .values()
+            .map(|input| input.output_path.clone())
+            .collect();
+        // Directory walk + removal off the async runtime (S3).
         tokio::task::spawn_blocking(move || {
-            // Safely collect actual files (only files, not directories)
-            let actual_files: HashSet<String> = match fs::read_dir(&sync_path) {
-                Ok(read_dir) => read_dir
-                    .filter_map(|entry| {
-                        let entry = match entry {
-                            Ok(e) => e,
-                            Err(e) => {
-                                log!(warn, "Failed to read directory entry: {}", e);
-                                return None;
-                            }
-                        };
-                        let path = entry.path();
-                        if path.is_file() {
-                            path.file_name()
-                                .and_then(|n| n.to_str())
-                                .map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-                Err(e) => {
-                    log!(
-                        warn,
-                        "Failed to read sync directory {}: {}",
-                        sync_path.display(),
-                        e
-                    );
-                    HashSet::new()
-                }
-            };
-
-            // Remove files that are not in our expected set
-            for file in actual_files.difference(&expected_files) {
-                let file_path = sync_path.join(file);
-                if let Err(e) = fs::remove_file(&file_path) {
-                    log!(
-                        warn,
-                        "Failed to remove stale Studio sync file '{}': {}",
-                        file,
-                        e
-                    );
-                }
-            }
+            studio_sync.remove_stale_files(&modules);
+            studio_sync.remove_expired_checkouts();
         })
         .await
         .expect("spawn_blocking panicked");

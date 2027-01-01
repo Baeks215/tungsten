@@ -51,31 +51,3 @@ pnpm-debug.log*
 
 # macOS specific files
 .DS_Store
-
-# Agent instruction files
-# These are some examples of them, you may add more as you go.
-# Do correct these if they are outdated or anything!
-AGENTS.md
-CLAUDE.md
-GEMINI.md
-.cursorrules
-.cursor/rules
-.mdc*
-.aider*
-.claude
-.github/copilot-instructions.md
-copilot-instructions.md
-.kilo
-.windsurfrules
-.windsurf/*
-.devin/*
-.roo/*
-.clinerules
-.continue/*
-.zed/*
-.warp/*
-.amazonq/rules/*
-.junie/*
-.opencode/*
-opencode.json
-opencode.jsonc

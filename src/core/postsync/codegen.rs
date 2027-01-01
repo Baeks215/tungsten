@@ -12,7 +12,7 @@ use crate::log;
 pub enum AssetRef {
     /// A Roblox cloud asset ID — emitted as `"rbxassetid://<id>"`.
     Id(u64),
-    /// A Studio content URI — emitted verbatim (e.g. `"rbxasset://.tungsten_proj/icon.png"`).
+    /// A Studio content URI — emitted verbatim (e.g. `"rbxasset://.tungsten/proj_1a2b3c4d/icon.0123456789.png"`).
     Uri(String),
 }
 
@@ -40,8 +40,8 @@ pub enum CodegenKind {
     /// `variants` is sorted ascending by scale (1, 2, 3, …).
     /// Emits a `function(dpiScale)` that returns the correct asset ID.
     DpiGroup {
-        /// (scale_factor, asset_id) pairs, sorted ascending by scale.
-        variants: Vec<(u8, u64)>,
+        /// (scale_factor, asset ref) pairs, sorted ascending by scale.
+        variants: Vec<(u8, AssetRef)>,
     },
 }
 
@@ -50,7 +50,7 @@ pub struct CodegenEntry {
     /// The asset reference used for codegen output.
     /// - `Asset` entries: the full ref (Id or Uri).
     /// - `Sprite` entries: the spritesheet ref (Id or Uri).
-    /// - `DpiGroup` entries: not used directly (variants carry their own IDs).
+    /// - `DpiGroup` entries: not used directly (variants carry their own refs).
     pub asset_ref: AssetRef,
     pub kind: CodegenKind,
 }
@@ -86,9 +86,10 @@ impl CodegenEntry {
     }
 
     /// `variants` must be sorted ascending by scale factor.
-    /// DPI groups always use cloud IDs per variant.
-    pub fn dpi_group(name: String, variants: Vec<(u8, u64)>) -> Self {
-        let asset_ref = AssetRef::Id(variants.first().map(|&(_, id)| id).unwrap_or(0));
+    pub fn dpi_group(name: String, variants: Vec<(u8, AssetRef)>) -> Self {
+        let asset_ref = variants
+            .first()
+            .map_or(AssetRef::Id(0), |(_, asset_ref)| asset_ref.clone());
         Self {
             name,
             asset_ref,
@@ -303,7 +304,7 @@ fn generate_luau(
 
 /// Emit the Luau lines for a DpiGroup value: `key = function(dpiScale) ... end,`.
 /// The function body is indented relative to `depth` (the key's indent level).
-fn write_dpi_entry(key: &str, variants: &[(u8, u64)], out: &mut String, depth: usize) {
+fn write_dpi_entry(key: &str, variants: &[(u8, AssetRef)], out: &mut String, depth: usize) {
     let ind = "\t".repeat(depth);
     let ind1 = "\t".repeat(depth + 1);
     let ind2 = "\t".repeat(depth + 2);
@@ -314,20 +315,20 @@ fn write_dpi_entry(key: &str, variants: &[(u8, u64)], out: &mut String, depth: u
     let mut sorted = variants.to_vec();
     sorted.sort_by_key(|b| std::cmp::Reverse(b.0)); // descending
 
-    for (i, &(scale, id)) in sorted.iter().enumerate() {
+    for (i, (scale, asset_ref)) in sorted.iter().enumerate() {
         if i == 0 {
             line(out, &format!("{}if dpiScale >= {} then", ind1, scale));
-            line(out, &format!("{}return \"rbxassetid://{}\"", ind2, id));
-        } else if scale > 1 {
+            line(out, &format!("{}return {}", ind2, asset_ref.luau_string()));
+        } else if *scale > 1 {
             line(out, &format!("{}elseif dpiScale >= {} then", ind1, scale));
-            line(out, &format!("{}return \"rbxassetid://{}\"", ind2, id));
+            line(out, &format!("{}return {}", ind2, asset_ref.luau_string()));
         }
     }
 
     // The 1x fallback (lowest scale).
-    if let Some((_, id)) = sorted.iter().min_by_key(|&&(s, _)| s) {
+    if let Some((_, asset_ref)) = sorted.last() {
         line(out, &format!("{}else", ind1));
-        line(out, &format!("{}return \"rbxassetid://{}\"", ind2, id));
+        line(out, &format!("{}return {}", ind2, asset_ref.luau_string()));
     }
 
     line(out, &format!("{}end", ind1));
@@ -529,7 +530,14 @@ mod tests {
 
     fn dpi_entries() -> Vec<CodegenEntry> {
         vec![
-            CodegenEntry::dpi_group("hello.png".into(), vec![(1, 100), (2, 200), (3, 300)]),
+            CodegenEntry::dpi_group(
+                "hello.png".into(),
+                vec![
+                    (1, AssetRef::Id(100)),
+                    (2, AssetRef::Id(200)),
+                    (3, AssetRef::Id(300)),
+                ],
+            ),
             CodegenEntry::asset_id("other.png".into(), 999),
         ]
     }
@@ -583,7 +591,7 @@ mod tests {
         let path_str = path.to_str().unwrap();
         let entries = vec![CodegenEntry::dpi_group(
             "ui/hello.png".into(),
-            vec![(1, 10), (2, 20)],
+            vec![(1, AssetRef::Id(10)), (2, AssetRef::Id(20))],
         )];
         generate(entries, "Assets", "nested", true, path_str, false).unwrap();
         let c = std::fs::read_to_string(&path).unwrap();

@@ -4,7 +4,7 @@
 //! v2 keyed entries by `(input_group, processed_content_hash)`; v3 keys them
 //! by per-asset name. The migrator re-runs the sync pipeline's
 //! prepare/hash/pack steps against the files on disk to reconstruct each
-//! asset's name and hashes, then lifts the cached `asset_id` / `studio_uri`
+//! asset's name and hashes, then lifts the cached `asset_id`
 //! out of the matching v2 entry.
 
 use std::collections::HashMap;
@@ -90,7 +90,8 @@ pub fn default_lockfile_path() -> PathBuf {
     new
 }
 
-/// v2 lockfile shape: `input_name -> hash -> { asset_id, studio_uri }`.
+/// v2 lockfile shape: `input_name -> hash -> { asset_id }`. Its
+/// `studio_uri` is ignored: Studio paths are no longer stored.
 #[derive(Deserialize, Default)]
 struct V2Lockfile {
     #[serde(default)]
@@ -102,8 +103,6 @@ struct V2Lockfile {
 #[derive(Deserialize, Default, Clone)]
 struct V2Entry {
     asset_id: Option<u64>,
-    #[serde(default)]
-    studio_uri: Option<String>,
 }
 
 /// Read the v2 lockfile. Refuses a v3+ file unless `force` is set.
@@ -198,7 +197,7 @@ pub fn migrate_v2_to_v3(opts: &MigrationOptions) -> Result<MigrationReport> {
         discovered.extend(discover_input(input_name, &root, input)?);
     }
 
-    // 2. Lift cached ids/uris from v2 into the v3 entries.
+    // 2. Lift cached ids from v2 into the v3 entries.
     let mut inputs: std::collections::BTreeMap<
         String,
         std::collections::BTreeMap<String, LockfileEntry>,
@@ -212,7 +211,6 @@ pub fn migrate_v2_to_v3(opts: &MigrationOptions) -> Result<MigrationReport> {
             source_hash: d.source_hash.clone(),
             hash: d.hash.clone(),
             id: None,
-            studio_uri: None,
             packable: d.packable,
             slice: d.slice,
             dpi: Default::default(),
@@ -223,7 +221,6 @@ pub fn migrate_v2_to_v3(opts: &MigrationOptions) -> Result<MigrationReport> {
             (Some(hash), _) => match lookup_v2(&v2, hash) {
                 Some(e) => {
                     entry.id = e.asset_id;
-                    entry.studio_uri = e.studio_uri.clone();
                     migrated += 1;
                 }
                 None => unmapped.push(d.name.clone()),
@@ -238,7 +235,6 @@ pub fn migrate_v2_to_v3(opts: &MigrationOptions) -> Result<MigrationReport> {
                                 DpiVariant {
                                     hash: vhash.clone(),
                                     id: e.asset_id,
-                                    studio_uri: e.studio_uri.clone(),
                                 },
                             );
                             migrated += 1;
@@ -327,9 +323,13 @@ fn backup_path_of(lockfile: &Path) -> PathBuf {
 }
 
 /// The v2 lockfile does not record which input an asset came from, so search
-/// every input group for the processed hash.
+/// every input group for the processed hash. Entries without a cloud ID only
+/// held a Studio path, so there is nothing to carry over.
 fn lookup_v2<'a>(v2: &'a V2Lockfile, hash: &str) -> Option<&'a V2Entry> {
-    v2.inputs.values().find_map(|m| m.get(hash))
+    v2.inputs
+        .values()
+        .filter_map(|m| m.get(hash))
+        .find(|e| e.asset_id.is_some())
 }
 
 /// Discover every asset for one input: computes names, source hashes,
@@ -639,7 +639,6 @@ asset_id = 7
         let total: usize = v2.inputs.values().map(|m| m.len()).sum();
         assert_eq!(total, 2);
         assert_eq!(v2.inputs["images"]["abc"].asset_id, Some(42));
-        assert_eq!(v2.inputs["models"]["def"].studio_uri, None);
     }
 
     #[test]

@@ -104,6 +104,22 @@ tungsten watch <target> [flags]
 
 ---
 
+## `tungsten clean`
+
+Removes the asset copies that `studio` syncs made in Roblox Studio's content folder. Your source assets are never touched, and the next `studio` sync recreates the copies.
+
+```bash title="Terminal"
+tungsten clean [flags]
+```
+
+### Flags
+
+| Flag    | Value     | Description                                                                                 |
+| ------- | --------- | ------------------------------------------------------------------------------------------- |
+| `--all` | `boolean` | Removes the copies of every project and worktree, instead of only the current checkout's.   |
+
+---
+
 ## `tungsten migrate-lock`
 
 Explicitly migrates a legacy v2 lockfile (`tungsten.lock.toml` or v2 `tungsten.lock`) to the v3 name-keyed format (`tungsten.lock`).

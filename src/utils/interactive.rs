@@ -69,12 +69,13 @@ pub struct AssetCounts {
     pub audio: usize,
     pub models: usize,
     pub animations: usize,
+    pub meshes: usize,
     pub other: usize,
 }
 
 impl AssetCounts {
     pub fn total(&self) -> usize {
-        self.images + self.audio + self.models + self.animations + self.other
+        self.images + self.audio + self.models + self.animations + self.meshes + self.other
     }
 
     pub fn summary(&self) -> String {
@@ -90,6 +91,9 @@ impl AssetCounts {
         }
         if self.animations > 0 {
             parts.push(format!("{} animations", self.animations));
+        }
+        if self.meshes > 0 {
+            parts.push(format!("{} meshes", self.meshes));
         }
         if self.other > 0 {
             parts.push(format!("{} other", self.other));

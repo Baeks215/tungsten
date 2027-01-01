@@ -1,15 +1,13 @@
-//! Raw (non-image) asset processing: audio transcode/normalize and model passthrough.
+//! Raw (non-image) asset processing: audio transcode/normalize, model and mesh passthrough.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use bytes::Bytes;
 use rayon::prelude::*;
-use relative_path::RelativePathBuf;
 
 use crate::core::assets::asset::{
-    self, AssetKind, AssetMeta, AudioFormat, WebAsset, is_animation_file, stem_name,
+    self, AssetKind, AssetMeta, AudioFormat, is_animation_file, stem_name,
 };
 use crate::core::assets::audio::transcode::{ResolvedAudioOptions, transcode_to_ogg};
 use crate::core::assets::img::compress::{CompressOptions, compress_image};
@@ -19,7 +17,6 @@ use crate::core::postsync::lockfile::{hash_bytes, hash_parts};
 use crate::log;
 use crate::utils::logger::{clear_progress_line, progress};
 
-use super::codegen_write::{seed_web_assets, write_codegen};
 use super::dispatch::{
     DispatchPhase, PendingAsset, SyncContext, collect_upload_results, dispatch_asset,
 };
@@ -27,6 +24,10 @@ use super::paths::relative_path;
 
 /// Progress label for the decode/normalize/encode pass.
 const TRANSCODE_PHASE: &str = "Transcoding";
+
+/// Every version of Roblox's `.mesh` format starts with this, followed by the
+/// version number.
+const MESH_MAGIC: &[u8] = b"version ";
 
 pub struct RawPending {
     pub name: String,
@@ -153,6 +154,10 @@ fn prepare_raw_file(
         }
     };
 
+    if kind == AssetKind::Mesh && !bytes.starts_with(MESH_MAGIC) {
+        anyhow::bail!("\"{}\" is not a Roblox .mesh file", path.display());
+    }
+
     let name = stem_name(&relative_path(path, base_path));
 
     // Audio cache key mixes source bytes with the settings fingerprint;
@@ -240,8 +245,8 @@ fn finish_raw_file(
     };
 
     // Audio transcoding may have emptied the buffer (dry run); don't try to
-    // image-compress audio or an empty buffer.
-    let data = if data.is_empty() {
+    // image-compress audio or an empty buffer. Meshes are copied untouched.
+    let data = if data.is_empty() || kind == AssetKind::Mesh {
         data
     } else {
         maybe_compress(data, &out_ext, compress_options)
@@ -275,19 +280,9 @@ pub async fn process_raw(
     paths: Vec<PathBuf>,
     compress_options: Option<&CompressOptions>,
     audio_options: Option<&ResolvedAudioOptions>,
-    web_assets: &HashMap<RelativePathBuf, WebAsset>,
-) -> u32 {
+    codegen_entries: &mut Vec<CodegenEntry>,
+) {
     let base_path = ctx.base_path;
-
-    // Seed web assets into codegen entries first
-    let mut codegen_entries: Vec<CodegenEntry> = Vec::new();
-    seed_web_assets(
-        web_assets,
-        base_path,
-        ctx.codegen.strip_extension,
-        ctx.codegen.strip_whitespace,
-        &mut codegen_entries,
-    );
 
     // Phase 1: read and classify files in parallel (no expensive work yet).
     // Paths are read here so the lockfile lookup below can short-circuit
@@ -319,30 +314,22 @@ pub async fn process_raw(
     }
 
     // Phase 2: serve already-uploaded audio straight from the lockfile so
-    // unchanged files skip the decode/encode round-trip entirely.
+    // unchanged files skip the decode/encode round-trip entirely. Changed
+    // settings don't upload it again either; dispatch reports those.
     let mut pending: Vec<RawPending> = Vec::new();
     let mut to_process: Vec<PreparedFile> = Vec::new();
     for prep in prepared {
-        let cached = prep
-            .audio_cache_key
-            .as_ref()
-            .filter(|_| ctx.target == super::Target::Cloud && !ctx.dry_run)
-            .and_then(|key| {
-                let hit = ctx
+        let cached = prep.audio_cache_key.clone().filter(|_| {
+            ctx.target == super::Target::Cloud
+                && !ctx.dry_run
+                && ctx
                     .lockfile
-                    .entry(ctx.input_name, &prep.name)
-                    .is_some_and(|e| e.hash.as_deref() == Some(key.as_str()) && e.id.is_some());
-                hit.then(|| (key.clone(), 0u64))
-            });
+                    .cached_plain_id(ctx.input_name, &prep.name, &prep.source_hash)
+                    .is_some()
+        });
         match cached {
             // The lockfile hit is reported once, later, by dispatch.
-            Some((key, id)) => {
-                log!(
-                    debug,
-                    "{}: unchanged, skipping (cached asset {})",
-                    prep.name,
-                    id
-                );
+            Some(key) => {
                 let display_name = prep.meta.resolve_name(&prep.name).to_string();
                 let description = prep
                     .meta
@@ -499,14 +486,11 @@ pub async fn process_raw(
                     studio_needs_upload,
                 },
                 &mut phase,
-                &mut codegen_entries,
+                codegen_entries,
             );
         }
-        collect_upload_results(&mut phase, &mut codegen_entries).await;
+        collect_upload_results(&mut phase, codegen_entries).await;
     }
-
-    write_codegen(ctx, codegen_entries);
-    ctx.errors
 }
 
 #[cfg(test)]
@@ -583,5 +567,31 @@ mod tests {
         let prep = prepare_raw_file(&model, &base, None).unwrap();
         assert_eq!(prep.kind, AssetKind::Model(ModelFormat::Roblox));
         assert_eq!(prep.meta.resolve_asset_type(), None);
+    }
+
+    const MESH: &[u8] = b"version 2.00\nfake geometry";
+
+    #[test]
+    fn mesh_is_passed_through_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Coin.mesh");
+        std::fs::write(&path, MESH).unwrap();
+
+        let base = dir.path().to_string_lossy().into_owned();
+        let prep = prepare_raw_file(&path, &base, None).unwrap();
+        // Image compression set on the input must not touch meshes.
+        let done = finish_raw_file(prep, Some(&CompressOptions::default()), None, false).unwrap();
+        assert_eq!(done.kind, AssetKind::Mesh);
+        assert_eq!(done.bytes, MESH);
+        assert_eq!(done.hash, hash_bytes(MESH));
+    }
+
+    #[test]
+    fn file_that_is_not_a_mesh_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Coin.mesh");
+        std::fs::write(&path, b"<?xml version=\"1.0\"?>").unwrap();
+        let base = dir.path().to_string_lossy().into_owned();
+        assert!(prepare_raw_file(&path, &base, None).is_err());
     }
 }

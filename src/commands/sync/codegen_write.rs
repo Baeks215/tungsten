@@ -35,8 +35,13 @@ pub fn seed_web_assets(
 }
 
 /// Generates (and writes) the Luau module for this input from its codegen
-/// entries, honoring the input's resolved `[codegen]` settings.
+/// entries, honoring the input's resolved `[codegen]` settings. Dry runs have
+/// no real asset refs, so they leave the existing module alone.
 pub fn write_codegen(ctx: &mut SyncContext<'_>, mut codegen_entries: Vec<CodegenEntry>) {
+    if ctx.dry_run {
+        return;
+    }
+
     let strip_whitespace = ctx.codegen.strip_whitespace;
     if strip_whitespace {
         for entry in &mut codegen_entries {
