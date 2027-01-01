@@ -10,6 +10,10 @@
     <p>Read the official documentation <a href="https://pwnwrkz.github.io/tungsten">here</a>.</p>
 </div>
 
+> [!NOTE]
+> This is a fork of [pwnwrkz/tungsten](https://github.com/pwnwrkz/tungsten). AI was used to add some features tailored to my use cases.
+> See the [changelog](CHANGELOG.md) for what changed. The documentation linked above covers the original project.
+
 # Credits
 
 ### Tungsten
